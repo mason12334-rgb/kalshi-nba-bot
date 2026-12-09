@@ -5,9 +5,13 @@ name: kalshi-nba
 on:
   schedule:
     - cron: "*/5 15-23,0-4 * * *"   # injury + price watch: every 5 min, 10am-midnight ET (free, no odds credits)
-    - cron: "37 22 * * *"           # full edge scan + parlays: 5:37pm ET, after the 5pm official injury report
-    # On a paid Odds API plan, add more scans, e.g.  - cron: "7 17 * * *"  (12:07pm ET)
+    - cron: "7 18,22 * * *"         # full edge scan + parlays + paper bets: 1:07pm and 5:07pm ET
+    # Paper-test setting: 2 scans/day, all prop types (~50 Odds API credits/day). After the test,
+    # drop to one scan ("7 22 * * *") and "--markets spread points" to fit the free 500/month.
   workflow_dispatch: {}             # "Run workflow" button = full scan on demand
+
+permissions:
+  contents: write                   # lets the run save paper_bets.csv back to the repo
 
 concurrency:
   group: kalshi-nba
@@ -38,16 +42,32 @@ jobs:
         run: python kalshi_nba_edge.py --once --ntfy "$NTFY_TOPIC"
 
       - name: Full edge scan + parlays
-        if: github.event.schedule == '37 22 * * *' || github.event_name == 'workflow_dispatch'
-        run: python kalshi_nba_edge.py --markets spread points --push --ntfy "$NTFY_TOPIC" --csv edges.csv
+        if: github.event.schedule == '7 18,22 * * *' || github.event_name == 'workflow_dispatch'
+        run: |
+          python kalshi_nba_edge.py --hours 12 --push --ntfy "$NTFY_TOPIC" --csv edges.csv
+          python paper.py log edges.csv
 
       - name: Keep the CSV from the scan
-        if: github.event.schedule == '37 22 * * *' || github.event_name == 'workflow_dispatch'
+        if: github.event.schedule == '7 18,22 * * *' || github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: edges
           path: edges.csv
           if-no-files-found: ignore
+
+      - name: Settle paper bets from Kalshi results
+        if: always()
+        run: python paper.py settle
+
+      - name: Save paper bets to the repo (the Google Sheet reads this file)
+        if: always()
+        run: |
+          git config user.name "kalshi-nba-bot"
+          git config user.email "kalshi-nba-bot@users.noreply.github.com"
+          git add paper_bets.csv 2>/dev/null || exit 0
+          git diff --cached --quiet && exit 0
+          git commit -m "paper bets $(date -u +%Y-%m-%dT%H:%MZ)"
+          git pull --rebase -q && git push -q
 
       - name: Save state for the next run
         if: always()
