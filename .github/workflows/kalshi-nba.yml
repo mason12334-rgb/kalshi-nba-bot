@@ -1,0 +1,57 @@
+# Runs the Kalshi NBA scanner on GitHub's servers so no computer has to stay on.
+# Times are UTC. Eastern = UTC-5 until DST starts in March (then UTC-4: shift hours by 1).
+name: kalshi-nba
+
+on:
+  schedule:
+    - cron: "*/5 15-23,0-4 * * *"   # injury + price watch: every 5 min, 10am-midnight ET (free, no odds credits)
+    - cron: "37 22 * * *"           # full edge scan + parlays: 5:37pm ET, after the 5pm official injury report
+    # On a paid Odds API plan, add more scans, e.g.  - cron: "7 17 * * *"  (12:07pm ET)
+  workflow_dispatch: {}             # "Run workflow" button = full scan on demand
+
+concurrency:
+  group: kalshi-nba
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pypdf
+      - name: Restore saved state (injury statuses, prices, sent alerts)
+        uses: actions/cache/restore@v4
+        with:
+          path: .kalshi_nba_injury_state.json
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+
+      - name: Injury + Kalshi price watch
+        if: github.event.schedule == '*/5 15-23,0-4 * * *'
+        run: python kalshi_nba_edge.py --once --ntfy "$NTFY_TOPIC"
+
+      - name: Full edge scan + parlays
+        if: github.event.schedule == '37 22 * * *' || github.event_name == 'workflow_dispatch'
+        run: python kalshi_nba_edge.py --markets spread points --push --ntfy "$NTFY_TOPIC" --csv edges.csv
+
+      - name: Keep the CSV from the scan
+        if: github.event.schedule == '37 22 * * *' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: edges
+          path: edges.csv
+          if-no-files-found: ignore
+
+      - name: Save state for the next run
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .kalshi_nba_injury_state.json
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
