@@ -118,10 +118,9 @@ def log(edges_path):
         nid += 1
         added += 1
         if tier == "S":
-            k.notify(os.environ.get("NTFY_TOPIC"), f"Safe parlay: {p['fair']*100:.0f}% to hit",
-                     "\n".join([f"{k.leg_label(c)} ({c['game']}) - {c['fair']*100:.0f}% fair, {c['price']*100:.0f}c"
-                                for c in p["legs"]] +
-                               [f"Pay <= {p['max']*100:.0f}c ({k.american(p['max'])}) for the combo on Kalshi."]))
+            k.notify(os.environ.get("NTFY_TOPIC"), f"Safe parlay ({p['fair']*100:.0f}% to hit)",
+                     " + ".join(k.leg_label(c) for c in p["legs"]) +
+                     f"\nBuild the combo; take it at {p['max']*100:.0f}¢ or less")
     save(bets)
     print(f"Paper trades: logged {added} new bet(s); {sum(b['status'] == 'open' for b in bets)} open.")
 

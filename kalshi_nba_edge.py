@@ -321,6 +321,17 @@ SHORT = {"out": "OUT", "doubtful": "D", "questionable": "Q", "probable": "P",
 _roster_cache = {}
 
 
+INJURY_WORDS = {"OUT": "OUT", "D": "Doubtful", "Q": "Questionable", "P": "Probable", "AVL": "Available",
+                "DTD": "Day-to-day", "GTD": "Game-time decision"}
+
+
+def injury_word(s):
+    """Plain-English status for phone alerts."""
+    if not s or s == "not listed" or str(s).startswith("cleared"):
+        return "Available" if s and str(s).startswith("cleared") else "not listed"
+    return INJURY_WORDS.get(short_status(s), s)
+
+
 def short_status(s):
     if not s:
         return ""
@@ -803,17 +814,15 @@ def push_edges(rows, parlays, args):
             continue
         fresh.append(r)
         alerted[k] = {"roi": r["roi"], "t": now}
-    lines = []
-    for r in fresh[:10]:
-        lines.append(f"{leg_label(r)} {r['side']} {r['price']*100:.0f}¢ | fair {r['fair']*100:.0f}% | "
-                     f"{r['roi']*100:+.0f}% {r.get('inj', '')} ({r['game']})")
+    fresh.sort(key=lambda r: r["roi"], reverse=True)
+    lines = [f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less" for r in fresh[:3]]
+    if len(fresh) > 3:
+        lines.append(f"+{len(fresh) - 3} more in your sheet")
     if fresh and parlays:
         p = parlays[0]
-        lines.append(f"\nTop {p['n']}-leg parlay: pay ≤ {p['max']*100:.0f}¢ ({american(p['max'])}), "
-                     f"fair {p['fair']*100:.0f}%")
-        lines += [f" • {leg_label(c)}" for c in p["legs"]]
+        lines.append(f"Parlay: {' + '.join(leg_label(c) for c in p['legs'])} (pay {p['max']*100:.0f}¢ or less)")
     if fresh:
-        notify(args.ntfy, f"{len(fresh)} new Kalshi NBA edge{'s' if len(fresh) > 1 else ''}", "\n".join(lines))
+        notify(args.ntfy, "Bet this" if len(fresh) == 1 else f"Bet these ({len(fresh)})", "\n".join(lines))
         print(f"\nPushed {len(fresh)} new edges to your phone.")
     else:
         print("\nNo new edges to push (already-sent ones are only re-sent if they improve 3+ points).")
@@ -944,8 +953,13 @@ def watch_tick(args, key, ctx):
             if c.get("note"):
                 print(f"  \"{c['note']}\"")
             print("\n".join(lines))
-            notify(args.ntfy, f"{c['name']}: {c['old']} -> {c['new']}",
-                   head + ("\n" + c["note"] if c.get("note") else "") + "\n" + "\n".join(lines[-12:]))
+            word = injury_word(c["new"])
+            pk = f"{c['key']}|{datetime.now(ET):%Y-%m-%d}"
+            if ctx["pushed_inj"].get(pk) != word:
+                ctx["pushed_inj"][pk] = word
+                opp = g["home"] if c["team"] == g["away"] else g["away"]
+                notify(args.ntfy, f"{c['name']}: {word}",
+                       f"{c['team'].split()[-1]} vs {opp.split()[-1]} · was {injury_word(c['old'])}")
             for tk, label in tickers.items():
                 tracking.setdefault(tk, {"base": prev_prices.get(tk, prices.get(tk)), "label": label,
                                          "since": time.time(), "news": f"{c['name']} {c['new']}"})
@@ -966,10 +980,10 @@ def watch_tick(args, key, ctx):
             print(f"  ↳ {datetime.now(ET):%H:%M:%S} {msg}")
             moves.append(msg)
             tr["base"] = now
-    if moves:
-        notify(args.ntfy, "Kalshi reacting", "\n".join(moves[:15]))
     ctx["state"], ctx["prev_prices"] = cur, prices
-    save_state(cur, ctx["log"], prices=prices, tracking=tracking)
+    today = f"|{datetime.now(ET):%Y-%m-%d}"
+    ctx["pushed_inj"] = {k2: v for k2, v in ctx["pushed_inj"].items() if k2.endswith(today)}
+    save_state(cur, ctx["log"], prices=prices, tracking=tracking, pushed_inj=ctx["pushed_inj"])
     if ctx["first"]:
         print(f"\n{len(prices)} Kalshi markets across {len(games)} games.")
         ctx["first"] = False
@@ -980,6 +994,7 @@ def new_ctx():
     state = load_state()
     return {"state": state, "log": (state or {}).get("changes", []),
             "prev_prices": (state or {}).get("prices", {}), "tracking": (state or {}).get("tracking", {}),
+            "pushed_inj": (state or {}).get("pushed_inj", {}),
             "first": True}
 
 
