@@ -12,6 +12,8 @@ Rules (fixed in advance so the test is honest):
   * One bet per contract per side per day: a later scan showing the same edge is skipped.
   * Parlays: the top parlay from each scan, $5 stake. Kalshi prices combos by quote, so
     the price logged is the legs' asks multiplied (an estimate; the real quote may differ).
+  * Safe parlays (tier S): 2 legs, each with an edge AND a 65%+ fair chance to hit, $5 stake.
+    Pushed to your phone when a new one is found.
   * Settlement uses Kalshi's own market result. Voided markets refund the stake.
 All bets go to paper_bets.csv, which the Google Sheet imports.
 """
@@ -29,6 +31,7 @@ COLS = ["id", "placed_et", "type", "market", "game", "bet", "side", "tickers", "
         "edge", "tier", "contracts", "stake", "exp_profit", "status", "pnl", "settled_et", "inj", "note"]
 SINGLE_STAKE, PARLAY_STAKE = 10.0, 5.0
 MIN_EDGE, MAX_GAP = 0.03, 2.0
+SAFE_LEG_MIN_FAIR = 0.65
 
 
 def load():
@@ -90,24 +93,35 @@ def log(edges_path):
         taken.add((r["ticker"], r["side"]))
         nid += 1
         added += 1
-    args = types.SimpleNamespace(parlay_max_gap=MAX_GAP, parlay_yes_only=False, max_legs=3, sgp=False,
-                                 parlay_min_prob=0.08, fee_rate=0.07, parlay_min_edge=0.05, parlays=1)
-    parlays = k.build_parlays(rows, args)
-    if parlays:
-        p = parlays[0]
+    base = dict(parlay_max_gap=MAX_GAP, parlay_yes_only=False, sgp=False, fee_rate=0.07,
+                parlay_min_edge=0.05, parlays=1)
+    best = k.build_parlays(rows, types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
+    safe_rows = [r for r in rows if r["roi"] >= MIN_EDGE and r["fair"] >= SAFE_LEG_MIN_FAIR]
+    safe = k.build_parlays(safe_rows, types.SimpleNamespace(max_legs=2, parlay_min_prob=0.0, **base))
+    for p, tier, label in ((best[0] if best else None, "P", ""), (safe[0] if safe else None, "S", "safe ")):
+        if not p:
+            continue
         key = "|".join(f"{c['ticker']}:{c['side']}" for c in p["legs"])
-        if (key, "COMBO") not in taken:
-            cost = p["est"] + k.fee_of(p["est"], 0.07)
-            n = PARLAY_STAKE / cost
-            bets.append({"id": nid, "placed_et": now_et(), "type": "parlay", "market": f"{p['n']}-leg",
-                         "game": " / ".join(c["game"] for c in p["legs"]),
-                         "bet": " + ".join(k.leg_label(c) for c in p["legs"]), "side": "COMBO",
-                         "tickers": key, "price": f2(p["est"]), "fair": f2(p["fair"]),
-                         "edge": f2(p["ev"]), "tier": "P", "contracts": f2(n), "stake": f2(PARLAY_STAKE),
-                         "exp_profit": f2(n * p["fair"] - PARLAY_STAKE), "status": "open", "pnl": "",
-                         "settled_et": "", "inj": "",
-                         "note": f"est. price; take only at <= {p['max']*100:.1f}c ({k.american(p['max'])})"})
-            added += 1
+        if (key, "COMBO") in taken:
+            continue
+        cost = p["est"] + k.fee_of(p["est"], 0.07)
+        n = PARLAY_STAKE / cost
+        bets.append({"id": nid, "placed_et": now_et(), "type": "parlay", "market": f"{p['n']}-leg {label}".strip(),
+                     "game": " / ".join(c["game"] for c in p["legs"]),
+                     "bet": " + ".join(k.leg_label(c) for c in p["legs"]), "side": "COMBO",
+                     "tickers": key, "price": f2(p["est"]), "fair": f2(p["fair"]),
+                     "edge": f2(p["ev"]), "tier": tier, "contracts": f2(n), "stake": f2(PARLAY_STAKE),
+                     "exp_profit": f2(n * p["fair"] - PARLAY_STAKE), "status": "open", "pnl": "",
+                     "settled_et": "", "inj": "",
+                     "note": f"est. price; take only at <= {p['max']*100:.1f}c ({k.american(p['max'])})"})
+        taken.add((key, "COMBO"))
+        nid += 1
+        added += 1
+        if tier == "S":
+            k.notify(os.environ.get("NTFY_TOPIC"), f"Safe parlay: {p['fair']*100:.0f}% to hit",
+                     "\n".join([f"{k.leg_label(c)} ({c['game']}) - {c['fair']*100:.0f}% fair, {c['price']*100:.0f}c"
+                                for c in p["legs"]] +
+                               [f"Pay <= {p['max']*100:.0f}c ({k.american(p['max'])}) for the combo on Kalshi."]))
     save(bets)
     print(f"Paper trades: logged {added} new bet(s); {sum(b['status'] == 'open' for b in bets)} open.")
 
