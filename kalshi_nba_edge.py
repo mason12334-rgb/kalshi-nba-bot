@@ -217,7 +217,8 @@ def apply_discovery(series_list):
             if any(w in title for w in words) and stat not in found:
                 found[stat] = t
     for stat, t in found.items():
-        KALSHI_SERIES[stat] = t
+        if KALSHI_SERIES[stat] not in {x["ticker"].upper() for x in series_list}:  # keep defaults that exist
+            KALSHI_SERIES[stat] = t
 
 
 def kalshi_price(m, side):
