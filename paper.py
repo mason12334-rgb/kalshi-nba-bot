@@ -28,7 +28,8 @@ import kalshi_nba_edge as k
 
 FILE = "paper_bets.csv"
 COLS = ["id", "placed_et", "type", "market", "game", "bet", "side", "tickers", "price", "fair",
-        "edge", "tier", "contracts", "stake", "exp_profit", "status", "pnl", "settled_et", "inj", "note"]
+        "edge", "tier", "contracts", "stake", "exp_profit", "status", "pnl", "settled_et", "inj", "note",
+        "grade", "why"]
 SINGLE_STAKE, PARLAY_STAKE = 10.0, 5.0
 MIN_EDGE, MAX_GAP = 0.03, 2.0
 SAFE_LEG_MIN_FAIR = 0.65
@@ -66,6 +67,7 @@ def read_edges(path):
                 r[c] = float(r[c]) if r.get(c) not in (None, "") else 0.0
             r["books"] = int(float(r.get("books") or 0))
             r["inj"] = r.get("inj") or ""
+            r["grade"], r["why"] = r.get("grade") or "", r.get("why") or ""
             m = re.match(r"^(.*) \d+\+ ", r["bet"]) if r["market"] != "spread" else None
             r["player"] = m.group(1) if m else None
             rows.append(r)
@@ -89,14 +91,16 @@ def log(edges_path):
                      "price": f2(r["price"]), "fair": f2(r["fair"]), "edge": f2(r["roi"]),
                      "tier": "A" if r["roi"] >= 0.05 else "B", "contracts": f2(n), "stake": f2(SINGLE_STAKE),
                      "exp_profit": f2(n * r["fair"] - SINGLE_STAKE), "status": "open", "pnl": "",
-                     "settled_et": "", "inj": r["inj"], "note": f"gap {r['gap']:g}, {r['books']} books"})
+                     "settled_et": "", "inj": r["inj"], "note": f"gap {r['gap']:g}, {r['books']} books",
+                     "grade": r["grade"], "why": r["why"]})
         taken.add((r["ticker"], r["side"]))
         nid += 1
         added += 1
     base = dict(parlay_max_gap=MAX_GAP, parlay_yes_only=False, sgp=False, fee_rate=0.07,
                 parlay_min_edge=0.05, parlays=1)
-    best = k.build_parlays(rows, types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
-    safe_rows = [r for r in rows if r["roi"] >= MIN_EDGE and r["fair"] >= SAFE_LEG_MIN_FAIR]
+    a_rows = [r for r in rows if r["grade"] in ("A", "")]  # parlays only from A-grade legs
+    best = k.build_parlays(a_rows, types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
+    safe_rows = [r for r in a_rows if r["roi"] >= MIN_EDGE and r["fair"] >= SAFE_LEG_MIN_FAIR]
     safe = k.build_parlays(safe_rows, types.SimpleNamespace(max_legs=2, parlay_min_prob=0.0, **base))
     for p, tier, label in ((best[0] if best else None, "P", ""), (safe[0] if safe else None, "S", "safe ")):
         if not p:
@@ -113,7 +117,8 @@ def log(edges_path):
                      "edge": f2(p["ev"]), "tier": tier, "contracts": f2(n), "stake": f2(PARLAY_STAKE),
                      "exp_profit": f2(n * p["fair"] - PARLAY_STAKE), "status": "open", "pnl": "",
                      "settled_et": "", "inj": "",
-                     "note": f"est. price; take only at <= {p['max']*100:.1f}c ({k.american(p['max'])})"})
+                     "note": f"est. price; take only at <= {p['max']*100:.1f}c ({k.american(p['max'])})",
+                     "grade": "A", "why": ""})
         taken.add((key, "COMBO"))
         nid += 1
         added += 1

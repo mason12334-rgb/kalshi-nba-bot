@@ -657,7 +657,7 @@ def scan(kalshi_by_stat, odds_events_full, args, inj=None, hot_teams=frozenset()
                     flag = merged_status(inj, norm_name(player)) if (inj and stat != "spread") else ""
                     if g["home"] in hot_teams or g["away"] in hot_teams:
                         flag = (flag + " ⚡").strip()
-                    r.update({"inj": flag, "market": stat, "player": player if stat != "spread" else None, "game": f"{g['away'].split()[-1]} @ {g['home'].split()[-1]}",
+                    r.update({"gid": g["id"], "inj": flag, "market": stat, "player": player if stat != "spread" else None, "game": f"{g['away'].split()[-1]} @ {g['home'].split()[-1]}",
                               "tip_et": g["start"].astimezone(ET).strftime("%m/%d %I:%M%p"),
                               "bet": label, "gap": gap, "books": books, "ticker": m.get("ticker", ""),
                               "ask_size": num(m.get(f"{r['side'].lower()}_ask_size_fp"))})
@@ -666,21 +666,107 @@ def scan(kalshi_by_stat, odds_events_full, args, inj=None, hot_teams=frozenset()
     return results, unmatched, out_listed
 
 
+# --------------------------------------------------------------- bet grading
+UNCERTAIN = {"Q", "D", "GTD"}
+GRADE_NOTE = ("A = clear edge, no injury doubt (only these go to your phone) · "
+              "B = decent, something to watch · C = wait/skip")
+
+
+def _statuses(inj, key):
+    o = short_status((((inj or {}).get("official") or {}).get(key) or {}).get("status"))
+    e = short_status((((inj or {}).get("espn") or {}).get(key) or {}).get("status"))
+    return o, e
+
+
+def grade_rows(rows, odds_events_full, inj, log, args):
+    """Grade each edge A/B/C using injury context, not just the price gap."""
+    events = {ev["id"]: ev for ev in odds_events_full}
+    now = datetime.now(timezone.utc)
+    fresh, new_out = {}, {}
+    for c in log or []:
+        try:
+            age = now - datetime.fromisoformat(c["time"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if not c.get("team"):
+            continue
+        if age < timedelta(minutes=args.fresh_news_min):
+            fresh[c["team"]] = c["name"]
+        if age < timedelta(hours=24) and short_status(c.get("new")) == "OUT":
+            new_out.setdefault(c["team"], {})[c["key"]] = c["name"]
+    cache = {}
+    for r in rows:
+        ev = events.get(r.get("gid"))
+        grade, why = "A", []
+
+        def down(g, msg):
+            nonlocal grade
+            grade = max(grade, g)
+            why.append(msg)
+
+        if r["roi"] < 0.05:
+            down("B", "edge under 5%")
+        if r["gap"] > 1.5:
+            down("B", "Kalshi line far from book line")
+        if r["books"] < 2:
+            down("B", "only 1 sportsbook")
+        if ev is None:
+            r["grade"], r["why"] = grade, "; ".join(why)
+            continue
+        home, away = ev["home_team"], ev["away_team"]
+        if ev["id"] not in cache:
+            cache[ev["id"]] = (spread_model(ev, args.spread_sd), prop_models(ev, "points"),
+                               {t: espn_roster(t) for t in (home, away)})
+        sm, pts, rosters = cache[ev["id"]]
+        for t in (home, away):
+            if t in fresh:
+                down("C", f"injury news ({fresh[t]}) under {args.fresh_news_min:g} min ago, books may lag")
+        if r["market"] == "spread":
+            for t in (home, away):
+                for key in rosters[t]:
+                    o, e = _statuses(inj, key)
+                    if (o or e) in UNCERTAIN and key in pts and pts[key]["line"] >= 17.5:
+                        down("C", f"{pts[key]['name']} {injury_word(o or e)}, line could move")
+        else:
+            key = norm_name(r.get("player") or "")
+            o, e = _statuses(inj, key)
+            if (o or e) in UNCERTAIN:
+                down("C", f"{r['player']} {injury_word(o or e)}, wait for his status")
+            elif e == "DTD" and not o:
+                down("B", f"{r['player']} day-to-day")
+            team = next((t for t in (home, away) if key in rosters[t]), None)
+            if team:
+                for mk in rosters[team] - {key}:
+                    o2, e2 = _statuses(inj, mk)
+                    if (o2 or e2) in UNCERTAIN and mk in pts and pts[mk]["line"] >= 14.5:
+                        down("B", f"teammate {pts[mk]['name']} {injury_word(o2 or e2)}")
+                if r["side"] == "YES":
+                    for mk, nm in new_out.get(team, {}).items():
+                        if mk != key:
+                            why.append(f"boost: {nm} out")
+            if sm and abs(sm["home_point"]) >= 10 and r["side"] == "YES":
+                down("B", f"blowout risk (spread {abs(sm['home_point']):g})")
+        r["grade"], r["why"] = grade, "; ".join(why)
+    return rows
+
+
 def print_table(rows, top):
     if not rows:
         print("\nNo lines cleared the edge threshold. Try --min-edge 0.02 or --max-gap 6.")
         return
-    hdr = f"{'#':>2} {'mkt':<8} {'game':<20} {'bet':<46} {'side':<4} {'ask':>5} {'fair':>5} {'EV¢':>5} {'ROI':>6} {'gap':>4} {'bks':>3} {'¼K':>5} {'inj':<7}"
+    hdr = f"{'#':>2} {'mkt':<8} {'game':<20} {'bet':<46} {'side':<4} {'ask':>5} {'fair':>5} {'EV¢':>5} {'ROI':>6} {'gap':>4} {'bks':>3} {'¼K':>5} {'inj':<7} {'grd':<3}"
     print("\n" + hdr + "\n" + "-" * len(hdr))
     for i, r in enumerate(rows[:top], 1):
         print(f"{i:>2} {r['market']:<8} {r['game'][:20]:<20} {r['bet'][:46]:<46} {r['side']:<4} "
               f"{r['price']*100:>4.0f}¢ {r['fair']*100:>4.1f} {r['ev']*100:>5.1f} {r['roi']*100:>5.1f}% "
-              f"{r['gap']:>4.1f} {r['books']:>3} {r['qkelly']*100:>4.1f}% {r.get('inj', ''):<7}")
+              f"{r['gap']:>4.1f} {r['books']:>3} {r['qkelly']*100:>4.1f}% {r.get('inj', ''):<7} {r.get('grade', ''):<3}")
+        if r.get("why"):
+            print(f"{'':>3}  ↳ {r['why']}")
 
 
 def write_csv(rows, path):
     cols = ["market", "game", "tip_et", "bet", "side", "price", "fee", "fair", "ev", "roi",
-            "gap", "books", "qkelly", "inj", "ask_size", "ticker"]
+            "gap", "books", "qkelly", "inj", "ask_size", "ticker", "grade", "why"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -806,7 +892,7 @@ def push_edges(rows, parlays, args):
     alerted = {k: v for k, v in alerted.items() if now - v["t"] < 24 * 3600}
     fresh = []
     for r in rows:
-        if r["roi"] < args.push_min_edge or r["gap"] > args.parlay_max_gap:
+        if r.get("grade", "A") != "A" or r["gap"] > args.parlay_max_gap:
             continue
         k = f"{r['ticker']}|{r['side']}"
         old = alerted.get(k)
@@ -815,7 +901,8 @@ def push_edges(rows, parlays, args):
         fresh.append(r)
         alerted[k] = {"roi": r["roi"], "t": now}
     fresh.sort(key=lambda r: r["roi"], reverse=True)
-    lines = [f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less" for r in fresh[:3]]
+    lines = [f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
+             + (f" ({r['why']})" if "boost" in r.get("why", "") else "") for r in fresh[:3]]
     if len(fresh) > 3:
         lines.append(f"+{len(fresh) - 3} more in your sheet")
     if fresh and parlays:
@@ -1137,6 +1224,8 @@ def main():
     ap.add_argument("--track-min", type=float, default=20,
                     help="after an alert, report Kalshi price moves for N minutes (default 20)")
     ap.add_argument("--no-injuries", action="store_true", help="skip the injury check")
+    ap.add_argument("--fresh-news-min", type=float, default=20,
+                    help="grade C if injury news hit the game this many minutes ago (default 20)")
     ap.add_argument("--once", action="store_true",
                     help="one watch poll then exit (for schedulers like GitHub Actions / cron)")
     ap.add_argument("--reprice", action="store_true",
@@ -1219,7 +1308,7 @@ def main():
         if remaining:
             print(f"  Odds API credits remaining: {remaining}")
 
-    inj, hot = None, frozenset()
+    inj, hot, log = None, frozenset(), []
     if not args.no_injuries:
         playing = {t for g in kalshi_games(kalshi_by_stat).values() for t in (g["home"], g["away"])}
         if args.demo:
@@ -1239,6 +1328,8 @@ def main():
             hot = frozenset(c["team"] for c in changes)
 
     rows, unmatched, out_listed = scan(kalshi_by_stat, odds_full, args, inj, hot)
+    if inj is not None:
+        grade_rows(rows, odds_full, inj, log if not args.demo else changes, args)
     if unmatched and not args.demo:
         print(f"  ({unmatched} Kalshi markets skipped: game already started, outside --hours, or no book odds)")
     if inj is not None:
@@ -1246,7 +1337,7 @@ def main():
         if changes is None:
             print("  First run: injury baseline saved. Next run will report status changes.")
     print_table(rows, args.top)
-    parlays = build_parlays(rows, args) if args.parlays else []
+    parlays = build_parlays([r for r in rows if r.get("grade", "A") == "A"], args) if args.parlays else []
     if args.parlays:
         print_parlays(parlays)
     if args.push and not args.demo:
@@ -1257,7 +1348,8 @@ def main():
         print(f"\nSaved {len(rows)} rows to {path}")
     print("\nask/fair in ¢ per $1 contract · EV¢ = fair − ask − fee · gap = Kalshi line vs book line "
           "(0 = direct match; bigger = more model) · ¼K = quarter-Kelly bankroll %\n"
-          "inj = player status (official·ESPN when they differ) · ⚡ = status change in this game in the last 3h")
+          "inj = player status (official·ESPN when they differ) · ⚡ = status change in this game in the last 3h\n"
+          + "grd: " + GRADE_NOTE)
 
 
 if __name__ == "__main__":
