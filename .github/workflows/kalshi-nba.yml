@@ -4,10 +4,9 @@ name: kalshi-nba
 
 on:
   schedule:
-    - cron: "*/5 15-23,0-4 * * *"   # injury + price watch: every 5 min, 10am-midnight ET (free, no odds credits)
-    - cron: "7 18,22 * * *"         # full edge scan + parlays + paper bets: 1:07pm and 5:07pm ET
-    # Paper-test setting: 2 scans/day, all prop types (~50 Odds API credits/day). After the test,
-    # drop to one scan ("7 22 * * *") and "--markets spread points" to fit the free 500/month.
+    - cron: "*/5 15-23,0-4 * * *"   # every run: injury + price watch (free). GitHub often runs this late.
+    # The full edge scan runs on the first run after 1pm ET and after 5pm ET (see scan_due.py),
+    # so a late or skipped GitHub run can't make us miss it. Each scan costs ~5 Odds API credits per game.
   workflow_dispatch: {}             # "Run workflow" button = full scan on demand
 
 permissions:
@@ -37,18 +36,26 @@ jobs:
           key: state-${{ github.run_id }}
           restore-keys: state-
 
+      - name: Is a scan due?
+        id: due
+        env:
+          EVENT: ${{ github.event_name }}
+        run: python scan_due.py | tee -a "$GITHUB_OUTPUT"
+
       - name: Injury + Kalshi price watch
-        if: github.event.schedule == '*/5 15-23,0-4 * * *'
         run: python kalshi_nba_edge.py --once --ntfy "$NTFY_TOPIC"
 
       - name: Full edge scan + parlays
-        if: github.event.schedule == '7 18,22 * * *' || github.event_name == 'workflow_dispatch'
+        if: steps.due.outputs.scan == 'true'
+        env:
+          SLOTS: ${{ steps.due.outputs.slots }}
         run: |
           python kalshi_nba_edge.py --hours 12 --push --ntfy "$NTFY_TOPIC" --csv edges.csv
           python paper.py log edges.csv
+          python scan_due.py mark
 
       - name: Keep the CSV from the scan
-        if: github.event.schedule == '7 18,22 * * *' || github.event_name == 'workflow_dispatch'
+        if: steps.due.outputs.scan == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: edges
@@ -64,7 +71,7 @@ jobs:
         run: |
           git config user.name "kalshi-nba-bot"
           git config user.email "kalshi-nba-bot@users.noreply.github.com"
-          git add paper_bets.csv 2>/dev/null || exit 0
+          git add paper_bets.csv last_scans.json 2>/dev/null || git add paper_bets.csv 2>/dev/null || exit 0
           git diff --cached --quiet && exit 0
           git commit -m "paper bets $(date -u +%Y-%m-%dT%H:%MZ)"
           git pull --rebase -q && git push -q
