@@ -69,6 +69,7 @@ def read_edges(path):
             r["inj"] = r.get("inj") or ""
             r["grade"], r["why"] = r.get("grade") or "", r.get("why") or ""
             r["team"] = r.get("team") or ""
+            r["opp"], r["pick"] = r.get("opp") or "", r.get("pick") or ""
             m = re.match(r"^(.*) \d+\+ ", r["bet"]) if r["market"] != "spread" else None
             r["player"] = m.group(1) if m else None
             rows.append(r)
@@ -83,15 +84,16 @@ def log(edges_path):
     rows = read_edges(edges_path)
     added = 0
     for r in rows:
-        if r["roi"] < MIN_EDGE or r["gap"] > MAX_GAP or (r["ticker"], r["side"]) in taken \
-                or r["grade"] == "C":
+        is_pick = r["pick"] == "ML"  # the nightly moneyline pick is always logged (tier M)
+        if (r["ticker"], r["side"]) in taken or (not is_pick and (
+                r["roi"] < MIN_EDGE or r["gap"] > MAX_GAP or r["grade"] == "C")):
             continue
         cost = r["price"] + r["fee"]
         n = SINGLE_STAKE / cost
         bets.append({"id": nid, "placed_et": now_et(), "type": "single", "market": r["market"],
                      "game": r["game"], "bet": k.leg_label(r), "side": r["side"], "tickers": r["ticker"],
                      "price": f2(r["price"]), "fair": f2(r["fair"]), "edge": f2(r["roi"]),
-                     "tier": "A" if r["roi"] >= 0.05 else "B", "contracts": f2(n), "stake": f2(SINGLE_STAKE),
+                     "tier": "M" if is_pick else ("A" if r["roi"] >= 0.05 else "B"), "contracts": f2(n), "stake": f2(SINGLE_STAKE),
                      "exp_profit": f2(n * r["fair"] - SINGLE_STAKE), "status": "open", "pnl": "",
                      "settled_et": "", "inj": r["inj"], "note": f"gap {r['gap']:g}, {r['books']} books",
                      "grade": r["grade"], "why": r["why"]})

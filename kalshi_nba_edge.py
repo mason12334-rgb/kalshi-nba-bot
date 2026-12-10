@@ -83,6 +83,7 @@ N = NormalDist()
 # Kalshi series tickers (auto-discovery below can override these).
 KALSHI_SERIES = {
     "spread": "KXNBASPREAD",
+    "moneyline": "KXNBAGAME",
     "points": "KXNBAPTS",
     "rebounds": "KXNBAREB",
     "assists": "KXNBAAST",
@@ -96,6 +97,7 @@ DISCOVERY_WORDS = {
 }
 ODDS_MARKET = {
     "spread": "spreads",
+    "moneyline": "h2h",
     "points": "player_points",
     "rebounds": "player_rebounds",
     "assists": "player_assists",
@@ -539,6 +541,21 @@ def spread_model(odds_event, sd):
     return {"mean_home": wavg(means), "home_point": median(pts), "books": len(means)}
 
 
+def ml_model(odds_event):
+    """Weighted, vig-free chance the home team wins, from each book's moneyline pair."""
+    home, away = odds_event["home_team"], odds_event["away_team"]
+    probs = []
+    for b in odds_event.get("bookmakers", []):
+        for mk in b.get("markets", []):
+            if mk["key"] != "h2h":
+                continue
+            o = {x["name"]: x for x in mk["outcomes"]}
+            if home in o and away in o:
+                ph, _ = devig(american_to_prob(o[home]["price"]), american_to_prob(o[away]["price"]))
+                probs.append((ph, BOOK_WEIGHT.get(b["key"], 1.0)))
+    return {"p_home": wavg(probs), "books": len(probs)} if probs else None
+
+
 def prob_spread(model, team, home, K, sd):
     mu = model["mean_home"] if team == home else -model["mean_home"]
     return 1 - N.cdf((K - mu) / sd)
@@ -621,11 +638,21 @@ def scan(kalshi_by_stat, odds_events_full, args, inj=None, hot_teams=frozenset()
                 continue
             if g["id"] not in model_cache:
                 model_cache[g["id"]] = (spread_model(g["odds"], args.spread_sd) if stat == "spread"
+                                        else ml_model(g["odds"]) if stat == "moneyline"
                                         else prop_models(g["odds"], stat))
             model = model_cache[g["id"]]
             if not model:
                 continue
-            if stat == "spread":
+            opp = None
+            if stat == "moneyline":
+                team, _ = parse_spread_market(m, g)
+                if team is None:
+                    continue
+                opp = g["away"] if team == g["home"] else g["home"]
+                fair = model["p_home"] if team == g["home"] else 1 - model["p_home"]
+                gap, books = 0.0, model["books"]
+                label = f"{team.split()[-1]} to win vs {opp.split()[-1]}"
+            elif stat == "spread":
                 team, K = parse_spread_market(m, g)
                 if team is None or K is None:
                     continue
@@ -654,10 +681,11 @@ def scan(kalshi_by_stat, odds_events_full, args, inj=None, hot_teams=frozenset()
                 continue
             for r in evaluate(fair, m, args.fee_rate):
                 if r["roi"] >= args.min_edge:
-                    flag = merged_status(inj, norm_name(player)) if (inj and stat != "spread") else ""
+                    is_prop = stat not in ("spread", "moneyline")
+                    flag = merged_status(inj, norm_name(player)) if (inj and is_prop) else ""
                     if g["home"] in hot_teams or g["away"] in hot_teams:
                         flag = (flag + " ⚡").strip()
-                    r.update({"gid": g["id"], "inj": flag, "market": stat, "player": player if stat != "spread" else None, "game": f"{g['away'].split()[-1]} @ {g['home'].split()[-1]}",
+                    r.update({"gid": g["id"], "inj": flag, "market": stat, "player": player if is_prop else None, "opp": opp, "game": f"{g['away'].split()[-1]} @ {g['home'].split()[-1]}",
                               "tip_et": g["start"].astimezone(ET).strftime("%m/%d %I:%M%p"),
                               "bet": label, "gap": gap, "books": books, "ticker": m.get("ticker", ""),
                               "ask_size": num(m.get(f"{r['side'].lower()}_ask_size_fp"))})
@@ -729,7 +757,7 @@ def grade_rows(rows, odds_events_full, inj, log, args):
         for t in (home, away):
             if t in fresh:
                 down("C", f"injury news ({fresh[t]}) under {args.fresh_news_min:g} min ago, books may lag")
-        if r["market"] == "spread":
+        if r["market"] in ("spread", "moneyline"):
             for t in (home, away):
                 for key in rosters[t]:
                     o, e = _statuses(inj, key)
@@ -775,7 +803,7 @@ def print_table(rows, top):
 
 def write_csv(rows, path):
     cols = ["market", "game", "tip_et", "bet", "side", "price", "fee", "fair", "ev", "roi",
-            "gap", "books", "qkelly", "inj", "ask_size", "ticker", "grade", "why", "team"]
+            "gap", "books", "qkelly", "inj", "ask_size", "ticker", "grade", "why", "team", "opp", "pick"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -845,6 +873,12 @@ def credit_alert(args, title, body):
 
 
 def leg_label(r):
+    if r["market"] == "moneyline":
+        if r["side"] == "YES":
+            return r["bet"]
+        team = r["bet"].split(" to win")[0]
+        opp = (r.get("opp") or "").split()[-1] if r.get("opp") else "the other team"
+        return f"{opp} to win (NO on {team})"
     if r["market"] == "spread":
         return r["bet"] if r["side"] == "YES" else "NOT " + r["bet"]
     m = re.match(r"^(.*) (\d+)\+ (\w+)", r["bet"])
@@ -915,6 +949,41 @@ def print_parlays(parlays):
 
 
 # --------------------------------------------------------------- push alerts
+def best_moneyline(kalshi_ml, odds_full, args, inj, log):
+    """Best-value moneyline of the night, even if no side clears the edge bar."""
+    if not kalshi_ml:
+        return None
+    a2 = argparse.Namespace(**{**vars(args), "min_edge": -1.0})
+    rows, _, _ = scan({"moneyline": kalshi_ml}, odds_full, a2, inj)
+    if inj is not None:
+        grade_rows(rows, odds_full, inj, log, a2)
+    rows = [r for r in rows if r.get("grade", "A") != "C" and r["books"] >= 2]
+    return max(rows, key=lambda r: r["roi"]) if rows else None
+
+
+def push_moneyline(pick, args):
+    """Once a day, at the first scan from 5pm ET on (latest injury news)."""
+    if not pick or datetime.now(ET).hour < 17:
+        return
+    st = load_state() or {}
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    if st.get("ml_day") == today:
+        return
+    line = f"{leg_label(pick)}: buy {pick['side']} at {pick['price']*100:.0f}¢ or less"
+    if pick["roi"] >= 0.01:
+        body = f"{line}\nFair chance {pick['fair']*100:.0f}%, edge +{pick['roi']*100:.0f}%. ({pick['game']})"
+        title = "Moneyline pick tonight"
+    else:
+        body = (f"{line}\nNo moneyline has a real edge tonight; this one is closest to fair "
+                f"({pick['fair']*100:.0f}% to win, edge {pick['roi']*100:+.0f}%). Fine to watch, small stake.")
+        title = "Moneyline pick tonight (no real edge)"
+    if pick.get("why"):
+        body += f"\nWatch: {pick['why'].split(';')[0]}"
+    notify(args.ntfy, title, body)
+    save_state(ml_day=today)
+    print(f"\nPushed moneyline pick: {line}")
+
+
 def push_edges(rows, parlays, args):
     """Push the new A-grade bets first, then fill up to 3 with the best new B-grade bets
     (labeled B), plus the top parlay. Bets already sent are only re-sent if they improve."""
@@ -1187,6 +1256,8 @@ def demo_data():
             outs += [{"name": "Over", "description": pl, "point": L, "price": o},
                      {"name": "Under", "description": pl, "point": L, "price": u}]
         mk.append({"key": "player_points", "outcomes": outs})
+        mk.append({"key": "h2h", "outcomes": [{"name": "Oklahoma City Thunder", "price": -420},
+                                               {"name": "Los Angeles Lakers", "price": 330}]})
         return {"key": key, "markets": mk}
 
     odds = [{"id": "demo1", "home_team": "Oklahoma City Thunder", "away_team": "Los Angeles Lakers",
@@ -1216,6 +1287,8 @@ def demo_data():
                    km("KXNBAPTS", "LUKA30", "Luka Dončić: 30+", None, 0.43, 0.59),
                    km("KXNBAPTS", "LUKA35", "Luka Dončić: 35+", None, 0.27, 0.75),
                    km("KXNBAPTS", "LBJ20", "LeBron James: 20+", None, 0.38, 0.64)],
+        "moneyline": [km("KXNBAGAME", "OKC", "Oklahoma City", None, 0.79, 0.23),
+                      km("KXNBAGAME", "LAL", "Los Angeles L", None, 0.22, 0.80)],
     }
     # second game so the parlay builder has cross-game legs
     ev2 = f"{d:%y}{d:%b}".upper() + f"{d:%d}BOSNYK"
@@ -1420,8 +1493,19 @@ def main():
                 p["with_b"] = True
     if args.parlays:
         print_parlays(parlays)
+    ml_pick = None
+    if "moneyline" in kalshi_by_stat:
+        ml_pick = best_moneyline(kalshi_by_stat["moneyline"], odds_full, args, inj,
+                                 log if not args.demo else (changes if inj is not None else []))
+        if ml_pick:
+            print(f"\nBest moneyline: {leg_label(ml_pick)} {ml_pick['side']} {ml_pick['price']*100:.0f}¢ "
+                  f"fair {ml_pick['fair']*100:.0f}% edge {ml_pick['roi']*100:+.1f}% [{ml_pick.get('grade', '')}]")
     if args.push and not args.demo:
         push_edges(rows, parlays, args)
+        push_moneyline(ml_pick, args)
+    if ml_pick:
+        rows = [r for r in rows if not (r["ticker"] == ml_pick["ticker"] and r["side"] == ml_pick["side"])]
+        rows.append(dict(ml_pick, pick="ML" if datetime.now(ET).hour >= 17 else ""))
     if rows:
         path = args.csv or f"kalshi_nba_edges_{datetime.now():%Y%m%d_%H%M}.csv"
         write_csv(rows, path)
