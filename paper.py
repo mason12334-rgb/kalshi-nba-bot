@@ -6,8 +6,8 @@ paper.py - paper trading for the Kalshi NBA scanner. No real money is touched.
   python paper.py settle          # settle open paper bets from Kalshi's official results
 
 Rules (fixed in advance so the test is honest):
-  * Singles: every edge with ROI >= 3% after fees and gap <= 2 (Kalshi line close to the
-    book line). Flat $10 stake at the Kalshi ask at scan time, Kalshi fee included.
+  * Singles: every A- or B-grade edge with ROI >= 3% after fees and gap <= 2 (Kalshi line
+    close to the book line). C-grade (wait/skip) bets are not taken. Flat $10 stake at the Kalshi ask at scan time, Kalshi fee included.
     Tier A = 5%+ edge (what gets pushed to your phone), tier B = 3-5%.
   * One bet per contract per side per day: a later scan showing the same edge is skipped.
   * Parlays: the top parlay from each scan, $5 stake. Kalshi prices combos by quote, so
@@ -82,7 +82,8 @@ def log(edges_path):
     rows = read_edges(edges_path)
     added = 0
     for r in rows:
-        if r["roi"] < MIN_EDGE or r["gap"] > MAX_GAP or (r["ticker"], r["side"]) in taken:
+        if r["roi"] < MIN_EDGE or r["gap"] > MAX_GAP or (r["ticker"], r["side"]) in taken \
+                or r["grade"] == "C":
             continue
         cost = r["price"] + r["fee"]
         n = SINGLE_STAKE / cost

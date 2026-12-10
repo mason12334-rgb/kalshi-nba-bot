@@ -710,6 +710,14 @@ def grade_rows(rows, odds_events_full, inj, log, args):
             down("B", "Kalshi line far from book line")
         if r["books"] < 2:
             down("B", "only 1 sportsbook")
+        if r["market"] != "spread":
+            bm = re.search(r"\(book ([\d.]+)\)", r.get("bet", ""))
+            if bm and float(bm.group(1)) < 4.5 and r["gap"] > 0:
+                down("C", "small-number stat off the book line, model not trusted")
+        if r["fair"] < 0.15:
+            down("C", "long shot, model unreliable at the extremes")
+        elif r["fair"] > 0.90:
+            down("B", "heavy favorite, little upside")
         if ev is None:
             r["grade"], r["why"] = grade, "; ".join(why)
             continue
