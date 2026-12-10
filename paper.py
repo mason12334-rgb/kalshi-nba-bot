@@ -68,6 +68,7 @@ def read_edges(path):
             r["books"] = int(float(r.get("books") or 0))
             r["inj"] = r.get("inj") or ""
             r["grade"], r["why"] = r.get("grade") or "", r.get("why") or ""
+            r["team"] = r.get("team") or ""
             m = re.match(r"^(.*) \d+\+ ", r["bet"]) if r["market"] != "spread" else None
             r["player"] = m.group(1) if m else None
             rows.append(r)
@@ -101,6 +102,11 @@ def log(edges_path):
                 parlay_min_edge=0.05, parlays=1)
     a_rows = [r for r in rows if r["grade"] in ("A", "")]  # parlays only from A-grade legs
     best = k.build_parlays(a_rows, types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
+    if not best:  # same fallback as the phone alert: allow B legs
+        best = k.build_parlays([r for r in rows if r["grade"] in ("A", "B", "")],
+                               types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
+        for p in best:
+            p["with_b"] = True
     safe_rows = [r for r in a_rows if r["roi"] >= MIN_EDGE and r["fair"] >= SAFE_LEG_MIN_FAIR]
     safe = k.build_parlays(safe_rows, types.SimpleNamespace(max_legs=2, parlay_min_prob=0.0, **base))
     for p, tier, label in ((best[0] if best else None, "P", ""), (safe[0] if safe else None, "S", "safe ")):
@@ -119,7 +125,7 @@ def log(edges_path):
                      "exp_profit": f2(n * p["fair"] - PARLAY_STAKE), "status": "open", "pnl": "",
                      "settled_et": "", "inj": "",
                      "note": f"est. price; take only at <= {p['max']*100:.1f}c ({k.american(p['max'])})",
-                     "grade": "", "why": "built from A-grade legs"})
+                     "grade": "", "why": "includes B legs" if p.get("with_b") else "built from A-grade legs"})
         taken.add((key, "COMBO"))
         nid += 1
         added += 1

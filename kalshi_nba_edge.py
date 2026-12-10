@@ -743,6 +743,7 @@ def grade_rows(rows, odds_events_full, inj, log, args):
             elif e == "DTD" and not o:
                 down("B", f"{r['player']} day-to-day")
             team = next((t for t in (home, away) if key in rosters[t]), None)
+            r["team"] = team.split()[-1] if team else ""
             if team:
                 for mk in rosters[team] - {key}:
                     o2, e2 = _statuses(inj, mk)
@@ -774,7 +775,7 @@ def print_table(rows, top):
 
 def write_csv(rows, path):
     cols = ["market", "game", "tip_et", "bet", "side", "price", "fee", "fair", "ev", "roi",
-            "gap", "books", "qkelly", "inj", "ask_size", "ticker", "grade", "why"]
+            "gap", "books", "qkelly", "inj", "ask_size", "ticker", "grade", "why", "team"]
     with open(path, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         w.writeheader()
@@ -828,9 +829,13 @@ def max_price_for(fair, min_edge, fee_rate):
 def leg_label(r):
     if r["market"] == "spread":
         return r["bet"] if r["side"] == "YES" else "NOT " + r["bet"]
-    base = r["bet"].split(" (book")[0]
-    base = base.replace(" points", " PTS").replace(" rebounds", " REB").replace(" assists", " AST").replace(" threes", " 3PM")
-    return base if r["side"] == "YES" else "UNDER " + base.replace("+", "")
+    m = re.match(r"^(.*) (\d+)\+ (\w+)", r["bet"])
+    if not m:
+        return r["bet"]
+    name, k, stat = m.groups()
+    ab = {"points": "PTS", "rebounds": "REB", "assists": "AST", "threes": "3PM"}.get(stat, stat.upper())
+    who = f"{name} ({r['team']})" if r.get("team") else name
+    return f"{who} {k}+ {ab}" if r["side"] == "YES" else f"{who} under {k} {ab}"
 
 
 def build_parlays(rows, args):
@@ -893,61 +898,57 @@ def print_parlays(parlays):
 
 # --------------------------------------------------------------- push alerts
 def push_edges(rows, parlays, args):
-    """Push A-grade bets that are new or got better since the last push (state file remembers).
-    On a day with no A-grade bets at all, push the best B-grade bets instead, clearly labeled."""
+    """Push the new A-grade bets first, then fill up to 3 with the best new B-grade bets
+    (labeled B), plus the top parlay. Bets already sent are only re-sent if they improve."""
     st = load_state() or {}
     alerted = st.get("alerted", {})
     now = time.time()
-    today = datetime.now(ET).strftime("%Y-%m-%d")
     alerted = {k: v for k, v in alerted.items() if now - v["t"] < 24 * 3600}
 
     def new_ones(cands):
         out = []
         for r in cands:
-            k = f"{r['ticker']}|{r['side']}"
-            old = alerted.get(k)
+            old = alerted.get(f"{r['ticker']}|{r['side']}")
             if old and r["roi"] < old["roi"] + 0.03 and now - old["t"] < 6 * 3600:
                 continue
             out.append(r)
         return sorted(out, key=lambda r: r["roi"], reverse=True)
 
     ok = [r for r in rows if r["gap"] <= args.parlay_max_gap]
-    a_rows = [r for r in ok if r.get("grade", "A") == "A"]
-    a_today = bool(a_rows) or st.get("a_pushed_day") == today
-    if a_rows:
-        fresh, tier = new_ones(a_rows), "A"
-    elif not a_today:
-        fresh, tier = new_ones([r for r in ok if r.get("grade") == "B" and r["roi"] >= args.min_edge])[:3], "B"
-    else:
-        fresh, tier = [], "A"
-    for r in fresh:
+    a_new = new_ones([r for r in ok if r.get("grade", "A") == "A"])
+    b_new = new_ones([r for r in ok if r.get("grade") == "B" and r["roi"] >= args.min_edge])
+    picks = a_new[:3] + b_new[:max(0, 3 - len(a_new))]
+    for r in picks:
         alerted[f"{r['ticker']}|{r['side']}"] = {"roi": r["roi"], "t": now}
-
-    if tier == "A":
-        lines = [f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
-                 + (f" ({r['why']})" if "boost" in r.get("why", "") else "") for r in fresh[:3]]
-        if len(fresh) > 3:
-            lines.append(f"+{len(fresh) - 3} more in your sheet")
-        if fresh and parlays:
-            p = parlays[0]
-            lines.append(f"Parlay: {' + '.join(leg_label(c) for c in p['legs'])} (pay {p['max']*100:.0f}¢ or less)")
-        title = "Bet this" if len(fresh) == 1 else f"Bet these ({len(fresh)})"
-    else:
-        lines = [f"B: {leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
-                 + (f" (watch: {r['why'].split(';')[0]})" if r.get("why") else "") for r in fresh]
-        lines.append("No A-grade bets today. These are B: decent, but each has something to watch.")
-        title = f"No A bets today. Best B bet{'s' if len(fresh) > 1 else ''} ({len(fresh)})"
-    if fresh:
-        notify(args.ntfy, title, "\n".join(lines))
-        if tier == "A":
-            st_day = {"a_pushed_day": today}
+    lines = []
+    for r in picks:
+        if r.get("grade", "A") == "A":
+            lines.append(f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
+                         + (f" ({r['why']})" if "boost" in r.get("why", "") else ""))
         else:
-            st_day = {}
-        save_state(alerted=alerted, **st_day)
-        print(f"\nPushed {len(fresh)} new {tier}-grade bets to your phone.")
+            lines.append(f"B: {leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
+                         + (f" (watch: {r['why'].split(';')[0]})" if r.get("why") else ""))
+    if len(a_new) > 3:
+        lines.append(f"+{len(a_new) - 3} more A bets in your sheet")
+    if picks and parlays:
+        p = parlays[0]
+        lines.append(f"Parlay{' (includes B legs)' if p.get('with_b') else ''}: "
+                     f"{' + '.join(leg_label(c) for c in p['legs'])} (pay {p['max']*100:.0f}¢ or less)")
+    na, nb = min(len(a_new), 3), len(picks) - min(len(a_new), 3)
+    if picks:
+        if nb == 0:
+            title = "Bet this" if na == 1 else f"Bet these ({na})"
+        elif na == 0:
+            title = f"No A bets. Best B bet{'s' if nb > 1 else ''} ({nb})"
+        else:
+            title = f"Bets: {na} A + {nb} B"
+        if nb:
+            lines.append("A = clear edge. B = decent, but each has something to watch.")
+        notify(args.ntfy, title, "\n".join(lines))
+        print(f"\nPushed {na} A and {nb} B bets to your phone.")
     else:
-        save_state(alerted=alerted)
         print("\nNo new bets to push (already-sent ones are only re-sent if they improve 3+ points).")
+    save_state(alerted=alerted)
 
 
 # --------------------------------------------------------------- watch mode
@@ -1371,7 +1372,13 @@ def main():
         if changes is None:
             print("  First run: injury baseline saved. Next run will report status changes.")
     print_table(rows, args.top)
-    parlays = build_parlays([r for r in rows if r.get("grade", "A") == "A"], args) if args.parlays else []
+    parlays = []
+    if args.parlays:
+        parlays = build_parlays([r for r in rows if r.get("grade", "A") == "A"], args)
+        if not parlays:  # not enough A legs: allow B legs, and say so
+            parlays = build_parlays([r for r in rows if r.get("grade", "A") in ("A", "B")], args)
+            for p in parlays:
+                p["with_b"] = True
     if args.parlays:
         print_parlays(parlays)
     if args.push and not args.demo:
