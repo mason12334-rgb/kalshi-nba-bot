@@ -118,7 +118,7 @@ def log(edges_path):
                      "exp_profit": f2(n * p["fair"] - PARLAY_STAKE), "status": "open", "pnl": "",
                      "settled_et": "", "inj": "",
                      "note": f"est. price; take only at <= {p['max']*100:.1f}c ({k.american(p['max'])})",
-                     "grade": "A", "why": ""})
+                     "grade": "", "why": "built from A-grade legs"})
         taken.add((key, "COMBO"))
         nid += 1
         added += 1
