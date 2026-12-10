@@ -893,35 +893,61 @@ def print_parlays(parlays):
 
 # --------------------------------------------------------------- push alerts
 def push_edges(rows, parlays, args):
-    """Push only edges that are new or got better since the last push (state file remembers)."""
+    """Push A-grade bets that are new or got better since the last push (state file remembers).
+    On a day with no A-grade bets at all, push the best B-grade bets instead, clearly labeled."""
     st = load_state() or {}
     alerted = st.get("alerted", {})
     now = time.time()
+    today = datetime.now(ET).strftime("%Y-%m-%d")
     alerted = {k: v for k, v in alerted.items() if now - v["t"] < 24 * 3600}
-    fresh = []
-    for r in rows:
-        if r.get("grade", "A") != "A" or r["gap"] > args.parlay_max_gap:
-            continue
-        k = f"{r['ticker']}|{r['side']}"
-        old = alerted.get(k)
-        if old and r["roi"] < old["roi"] + 0.03 and now - old["t"] < 6 * 3600:
-            continue
-        fresh.append(r)
-        alerted[k] = {"roi": r["roi"], "t": now}
-    fresh.sort(key=lambda r: r["roi"], reverse=True)
-    lines = [f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
-             + (f" ({r['why']})" if "boost" in r.get("why", "") else "") for r in fresh[:3]]
-    if len(fresh) > 3:
-        lines.append(f"+{len(fresh) - 3} more in your sheet")
-    if fresh and parlays:
-        p = parlays[0]
-        lines.append(f"Parlay: {' + '.join(leg_label(c) for c in p['legs'])} (pay {p['max']*100:.0f}¢ or less)")
-    if fresh:
-        notify(args.ntfy, "Bet this" if len(fresh) == 1 else f"Bet these ({len(fresh)})", "\n".join(lines))
-        print(f"\nPushed {len(fresh)} new edges to your phone.")
+
+    def new_ones(cands):
+        out = []
+        for r in cands:
+            k = f"{r['ticker']}|{r['side']}"
+            old = alerted.get(k)
+            if old and r["roi"] < old["roi"] + 0.03 and now - old["t"] < 6 * 3600:
+                continue
+            out.append(r)
+        return sorted(out, key=lambda r: r["roi"], reverse=True)
+
+    ok = [r for r in rows if r["gap"] <= args.parlay_max_gap]
+    a_rows = [r for r in ok if r.get("grade", "A") == "A"]
+    a_today = bool(a_rows) or st.get("a_pushed_day") == today
+    if a_rows:
+        fresh, tier = new_ones(a_rows), "A"
+    elif not a_today:
+        fresh, tier = new_ones([r for r in ok if r.get("grade") == "B" and r["roi"] >= args.min_edge])[:3], "B"
     else:
-        print("\nNo new edges to push (already-sent ones are only re-sent if they improve 3+ points).")
-    save_state(alerted=alerted)
+        fresh, tier = [], "A"
+    for r in fresh:
+        alerted[f"{r['ticker']}|{r['side']}"] = {"roi": r["roi"], "t": now}
+
+    if tier == "A":
+        lines = [f"{leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
+                 + (f" ({r['why']})" if "boost" in r.get("why", "") else "") for r in fresh[:3]]
+        if len(fresh) > 3:
+            lines.append(f"+{len(fresh) - 3} more in your sheet")
+        if fresh and parlays:
+            p = parlays[0]
+            lines.append(f"Parlay: {' + '.join(leg_label(c) for c in p['legs'])} (pay {p['max']*100:.0f}¢ or less)")
+        title = "Bet this" if len(fresh) == 1 else f"Bet these ({len(fresh)})"
+    else:
+        lines = [f"B: {leg_label(r)}: buy {r['side']} at {r['price']*100:.0f}¢ or less"
+                 + (f" (watch: {r['why'].split(';')[0]})" if r.get("why") else "") for r in fresh]
+        lines.append("No A-grade bets today. These are B: decent, but each has something to watch.")
+        title = f"No A bets today. Best B bet{'s' if len(fresh) > 1 else ''} ({len(fresh)})"
+    if fresh:
+        notify(args.ntfy, title, "\n".join(lines))
+        if tier == "A":
+            st_day = {"a_pushed_day": today}
+        else:
+            st_day = {}
+        save_state(alerted=alerted, **st_day)
+        print(f"\nPushed {len(fresh)} new {tier}-grade bets to your phone.")
+    else:
+        save_state(alerted=alerted)
+        print("\nNo new bets to push (already-sent ones are only re-sent if they improve 3+ points).")
 
 
 # --------------------------------------------------------------- watch mode
