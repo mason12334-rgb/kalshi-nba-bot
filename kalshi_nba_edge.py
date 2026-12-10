@@ -1350,6 +1350,8 @@ def main():
     ap.add_argument("--track-min", type=float, default=20,
                     help="after an alert, report Kalshi price moves for N minutes (default 20)")
     ap.add_argument("--no-injuries", action="store_true", help="skip the injury check")
+    ap.add_argument("--ml-only-push", action="store_true",
+                    help="with --push: send only the moneyline pick (for a moneyline-only manual run)")
     ap.add_argument("--low-credits", type=float, default=70,
                     help="push a warning when Odds API credits drop below this (default 70, about one scan)")
     ap.add_argument("--fresh-news-min", type=float, default=20,
@@ -1501,7 +1503,8 @@ def main():
             print(f"\nBest moneyline: {leg_label(ml_pick)} {ml_pick['side']} {ml_pick['price']*100:.0f}¢ "
                   f"fair {ml_pick['fair']*100:.0f}% edge {ml_pick['roi']*100:+.1f}% [{ml_pick.get('grade', '')}]")
     if args.push and not args.demo:
-        push_edges(rows, parlays, args)
+        if not args.ml_only_push:
+            push_edges(rows, parlays, args)
         push_moneyline(ml_pick, args)
     if ml_pick:
         rows = [r for r in rows if not (r["ticker"] == ml_pick["ticker"] and r["side"] == ml_pick["side"])]

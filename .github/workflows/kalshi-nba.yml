@@ -7,7 +7,12 @@ on:
     - cron: "*/5 15-23,0-4 * * *"   # every run: injury + price watch (free). GitHub often runs this late.
     # The full edge scan runs on the first run after 1pm ET and after 5pm ET (see scan_due.py),
     # so a late or skipped GitHub run can't make us miss it. Each scan costs ~5 Odds API credits per game.
-  workflow_dispatch: {}             # "Run workflow" button = full scan on demand
+  workflow_dispatch:                # "Run workflow" button = full scan on demand
+    inputs:
+      markets:
+        description: "Leave blank for the full scan. 'moneyline' = moneyline pick only (~1 credit/game)."
+        required: false
+        default: ""
 
 permissions:
   contents: write                   # lets the run save paper_bets.csv back to the repo
@@ -49,8 +54,13 @@ jobs:
         if: steps.due.outputs.scan == 'true'
         env:
           SLOTS: ${{ steps.due.outputs.slots }}
+          ONLY: ${{ github.event.inputs.markets }}
         run: |
-          python kalshi_nba_edge.py --hours 12 --push --ntfy "$NTFY_TOPIC" --csv edges.csv
+          if [ -n "$ONLY" ]; then
+            python kalshi_nba_edge.py --hours 12 --markets $ONLY --push --ml-only-push --ntfy "$NTFY_TOPIC" --csv edges.csv
+          else
+            python kalshi_nba_edge.py --hours 12 --push --ntfy "$NTFY_TOPIC" --csv edges.csv
+          fi
           python paper.py log edges.csv
           python scan_due.py mark
 
