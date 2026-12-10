@@ -668,8 +668,8 @@ def scan(kalshi_by_stat, odds_events_full, args, inj=None, hot_teams=frozenset()
 
 # --------------------------------------------------------------- bet grading
 UNCERTAIN = {"Q", "D", "GTD"}
-GRADE_NOTE = ("A = clear edge, no injury doubt (only these go to your phone) · "
-              "B = decent, something to watch · C = wait/skip")
+GRADE_NOTE = ("A = clear edge, no injury doubt (sent first) · "
+              "B = decent, something to watch (fills alerts to 3) · C = wait/skip, never sent")
 
 
 def _statuses(inj, key):
@@ -824,6 +824,24 @@ def max_price_for(fair, min_edge, fee_rate):
         else:
             hi = mid
     return lo
+
+
+def is_out_of_credits(msg):
+    m = msg.lower()
+    return "quota" in m or "out_of_usage" in m or "usage credits" in m or "http 401" in m
+
+
+def credit_alert(args, title, body):
+    """Phone push about Odds API credits, at most once per title per day."""
+    st = load_state() or {}
+    sent = st.get("credit_alerts", {})
+    today = datetime.now(ET).strftime("%Y-%m-%d")
+    if sent.get(title.split(":")[0]) == today:
+        return
+    notify(args.ntfy, title, body)
+    sent[title.split(":")[0]] = today
+    save_state(credit_alerts=sent)
+    print(f"  Pushed: {title}")
 
 
 def leg_label(r):
@@ -1259,6 +1277,8 @@ def main():
     ap.add_argument("--track-min", type=float, default=20,
                     help="after an alert, report Kalshi price moves for N minutes (default 20)")
     ap.add_argument("--no-injuries", action="store_true", help="skip the injury check")
+    ap.add_argument("--low-credits", type=float, default=70,
+                    help="push a warning when Odds API credits drop below this (default 70, about one scan)")
     ap.add_argument("--fresh-news-min", type=float, default=20,
                     help="grade C if injury news hit the game this many minutes ago (default 20)")
     ap.add_argument("--once", action="store_true",
@@ -1321,7 +1341,16 @@ def main():
 
         # Only spend Odds API credits on games Kalshi actually lists.
         now = datetime.now(timezone.utc)
-        events = [e for e in odds_events(key)
+        try:
+            all_events = odds_events(key)
+        except RuntimeError as ex:
+            if is_out_of_credits(str(ex)):
+                credit_alert(args, "Out of Odds API credits",
+                             "Edge scans are paused until the credits refill or the plan changes. "
+                             "Injury alerts and the paper-bet sheet keep working.")
+            print(f"  ! Odds API: {ex}")
+            all_events = []
+        events = [e for e in all_events
                   if now < datetime.fromisoformat(e["commence_time"].replace("Z", "+00:00"))
                   <= now + timedelta(hours=args.hours)]
         stub_games = [{"id": e["id"], "home": e["home_team"], "away": e["away_team"],
@@ -1340,8 +1369,18 @@ def main():
                 odds_full.append(full)
             except RuntimeError as ex:
                 print(f"  ! {e['away_team']} @ {e['home_team']}: {ex}")
+                if is_out_of_credits(str(ex)):
+                    credit_alert(args, "Out of Odds API credits",
+                                 f"Ran out partway through this scan ({len(odds_full)} games priced). "
+                                 "Edge scans are paused until the credits refill or the plan changes. "
+                                 "Injury alerts and the paper-bet sheet keep working.")
+                    break
         if remaining:
             print(f"  Odds API credits remaining: {remaining}")
+            if num(remaining) is not None and num(remaining) < args.low_credits:
+                credit_alert(args, f"Odds API credits low: {num(remaining):.0f} left",
+                             f"About {num(remaining) / max(1, len(odds_full) * len(omk)):.0f} more scan(s) "
+                             "at tonight's size. Tell Claude when you want to pick a plan.")
 
     inj, hot, log = None, frozenset(), []
     if not args.no_injuries:
