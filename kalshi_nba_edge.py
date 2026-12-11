@@ -893,7 +893,8 @@ def leg_label(r):
 def build_parlays(rows, args):
     best = {}
     for r in rows:
-        if r["gap"] > args.parlay_max_gap or not (0.25 <= r["fair"] <= 0.92) or "OUT" in r.get("inj", ""):
+        min_leg = getattr(args, "parlay_min_leg", 0.55)
+        if r["gap"] > args.parlay_max_gap or not (min_leg <= r["fair"] <= 0.92) or "OUT" in r.get("inj", ""):
             continue
         if args.parlay_yes_only and r["side"] != "YES":
             continue
@@ -917,10 +918,13 @@ def build_parlays(rows, args):
                 continue
             est = math.prod(c["price"] for c in combo)
             ev = fair / (est + fee_of(est, args.fee_rate)) - 1
+            if ev <= 0:
+                continue
             out.append({"legs": combo, "n": n, "fair": fair, "est": est, "ev": ev,
                         "max": max_price_for(fair, args.parlay_min_edge, args.fee_rate),
                         "sgp": len(set(games)) < n})
-    out.sort(key=lambda p: p["ev"], reverse=True)
+    # most likely to hit first (so 2 solid legs beat 3 with a long shot), then bigger edge
+    out.sort(key=lambda p: (round(p["fair"], 3), p["ev"]), reverse=True)
     # keep variety: don't let one leg appear in every suggestion
     picked, uses = [], {}
     for p in out:
@@ -949,39 +953,48 @@ def print_parlays(parlays):
 
 
 # --------------------------------------------------------------- push alerts
-def best_moneyline(kalshi_ml, odds_full, args, inj, log):
-    """Best-value moneyline of the night, even if no side clears the edge bar."""
+def best_moneylines(kalshi_ml, odds_full, args, inj, log, n=2):
+    """Best-value moneylines of the night (one per game), even if none clears the edge bar."""
     if not kalshi_ml:
-        return None
+        return []
     a2 = argparse.Namespace(**{**vars(args), "min_edge": -1.0})
     rows, _, _ = scan({"moneyline": kalshi_ml}, odds_full, a2, inj)
     if inj is not None:
         grade_rows(rows, odds_full, inj, log, a2)
-    rows = [r for r in rows if r.get("grade", "A") != "C" and r["books"] >= 2]
-    return max(rows, key=lambda r: r["roi"]) if rows else None
+    rows = sorted([r for r in rows if r.get("grade", "A") != "C" and r["books"] >= 2],
+                  key=lambda r: r["roi"], reverse=True)
+    picks, games = [], set()
+    for r in rows:
+        if r["game"] in games:
+            continue
+        picks.append(r)
+        games.add(r["game"])
+        if len(picks) >= n:
+            break
+    return picks
 
 
-def push_moneyline(pick, args):
+def push_moneyline(picks, args):
     """Once a day, at the first scan from 5pm ET on (latest injury news)."""
-    if not pick or datetime.now(ET).hour < 17:
+    if not picks or datetime.now(ET).hour < 17:
         return
     st = load_state() or {}
     today = datetime.now(ET).strftime("%Y-%m-%d")
     if st.get("ml_day") == today:
         return
-    line = f"{leg_label(pick)}: buy {pick['side']} at {pick['price']*100:.0f}¢ or less"
-    if pick["roi"] >= 0.01:
-        body = f"{line}\nFair chance {pick['fair']*100:.0f}%, edge +{pick['roi']*100:.0f}%. ({pick['game']})"
-        title = "Moneyline pick tonight"
-    else:
-        body = (f"{line}\nNo moneyline has a real edge tonight; this one is closest to fair "
-                f"({pick['fair']*100:.0f}% to win, edge {pick['roi']*100:+.0f}%). Fine to watch, small stake.")
-        title = "Moneyline pick tonight (no real edge)"
-    if pick.get("why"):
-        body += f"\nWatch: {pick['why'].split(';')[0]}"
-    notify(args.ntfy, title, body)
+    lines = []
+    for i, p in enumerate(picks, 1):
+        edge = (f"edge +{p['roi']*100:.0f}%" if p["roi"] >= 0.01
+                else f"no real edge ({p['roi']*100:+.0f}%), closest to fair")
+        line = (f"{i}. {leg_label(p)}: buy {p['side']} at {p['price']*100:.0f}¢ or less "
+                f"({p['fair']*100:.0f}% to win, {edge})")
+        if p.get("why"):
+            line += f" Watch: {p['why'].split(';')[0]}"
+        lines.append(line)
+    title = "Moneyline picks tonight" if len(picks) > 1 else "Moneyline pick tonight"
+    notify(args.ntfy, title, "\n".join(lines))
     save_state(ml_day=today)
-    print(f"\nPushed moneyline pick: {line}")
+    print("\nPushed moneyline picks:\n" + "\n".join(lines))
 
 
 def push_edges(rows, parlays, args):
@@ -1364,6 +1377,8 @@ def main():
     ap.add_argument("--push-min-edge", type=float, default=0.05, help="min ROI worth a push (default 5%%)")
     ap.add_argument("--parlays", type=int, default=5, help="parlay suggestions to show (0 = off)")
     ap.add_argument("--max-legs", type=int, default=3, help="max legs per parlay (default 3)")
+    ap.add_argument("--parlay-min-leg", type=float, default=0.55,
+                    help="every parlay leg must be at least this likely to hit (default 0.55)")
     ap.add_argument("--sgp", action="store_true", help="allow same-game parlays (correlation not modeled)")
     ap.add_argument("--parlay-yes-only", action="store_true", help="only YES legs (if Kalshi won't combo NO sides)")
     ap.add_argument("--parlay-max-gap", type=float, default=2.0,
@@ -1495,20 +1510,20 @@ def main():
                 p["with_b"] = True
     if args.parlays:
         print_parlays(parlays)
-    ml_pick = None
+    ml_picks = []
     if "moneyline" in kalshi_by_stat:
-        ml_pick = best_moneyline(kalshi_by_stat["moneyline"], odds_full, args, inj,
-                                 log if not args.demo else (changes if inj is not None else []))
-        if ml_pick:
-            print(f"\nBest moneyline: {leg_label(ml_pick)} {ml_pick['side']} {ml_pick['price']*100:.0f}¢ "
-                  f"fair {ml_pick['fair']*100:.0f}% edge {ml_pick['roi']*100:+.1f}% [{ml_pick.get('grade', '')}]")
+        ml_picks = best_moneylines(kalshi_by_stat["moneyline"], odds_full, args, inj,
+                                   log if not args.demo else (changes if inj is not None else []))
+        for p in ml_picks:
+            print(f"\nMoneyline pick: {leg_label(p)} {p['side']} {p['price']*100:.0f}¢ "
+                  f"fair {p['fair']*100:.0f}% edge {p['roi']*100:+.1f}% [{p.get('grade', '')}]")
     if args.push and not args.demo:
         if not args.ml_only_push:
             push_edges(rows, parlays, args)
-        push_moneyline(ml_pick, args)
-    if ml_pick:
-        rows = [r for r in rows if not (r["ticker"] == ml_pick["ticker"] and r["side"] == ml_pick["side"])]
-        rows.append(dict(ml_pick, pick="ML" if datetime.now(ET).hour >= 17 else ""))
+        push_moneyline(ml_picks, args)
+    for p in ml_picks:
+        rows = [r for r in rows if not (r["ticker"] == p["ticker"] and r["side"] == p["side"])]
+        rows.append(dict(p, pick="ML" if datetime.now(ET).hour >= 17 else ""))
     if rows:
         path = args.csv or f"kalshi_nba_edges_{datetime.now():%Y%m%d_%H%M}.csv"
         write_csv(rows, path)
