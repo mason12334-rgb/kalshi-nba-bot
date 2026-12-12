@@ -1,0 +1,27 @@
+# Manual only: sends a copy of a bet alert to check phone delivery. Uses no Odds API credits.
+name: ntfy-test
+on:
+  workflow_dispatch: {}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Send test bet alert
+        run: |
+          python - <<'PY'
+          import os, kalshi_nba_edge as k
+          t = os.environ.get("NTFY_TOPIC", "")
+          print("topic set:", bool(t), "length:", len(t))
+          k.notify(t, "TEST Bets: 2 A + 1 B", "\n".join([
+              "Isaiah Stewart (Grizzlies) 10+ PTS: buy YES at 55¢ or less",
+              "Tyrese Maxey (76ers) under 4 AST: buy NO at 26¢ or less",
+              "Parlay: Grant Williams (Hornets) 5+ PTS + Goga Bitadze (Magic) under 10 PTS (pay 51¢ or less)",
+              "A = clear edge. B = decent, but each has something to watch.",
+              "(test message from Claude)"]))
+          PY

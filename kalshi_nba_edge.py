@@ -509,14 +509,22 @@ def espn_roster(team):
 
 
 def notify(topic, title, body):
+    """Phone push via ntfy. Logs ntfy's reply so a silent failure shows up in the run log."""
     if not topic:
-        return
+        print(f"  ! ntfy push skipped (no topic set): {title}")
+        return False
     try:
-        http_get(f"https://ntfy.sh/{urllib.parse.quote(topic)}", retries=1, accept="*/*",
-                 data=body.encode()[:4000], headers={"Title": title.encode("ascii", "ignore").decode(),
-                                                     "Priority": "high", "Tags": "basketball"})
-    except RuntimeError as e:
+        b, _ = http_get(f"https://ntfy.sh/{urllib.parse.quote(topic)}", retries=2, accept="*/*",
+                        data=body.encode("utf-8")[:3900],
+                        headers={"Title": title.encode("ascii", "ignore").decode(),
+                                 "Priority": "high", "Tags": "basketball",
+                                 "Content-Type": "text/plain; charset=utf-8"})
+        reply = json.loads(b.decode() or "{}")
+        print(f"  ntfy ok: id={reply.get('id')} event={reply.get('event')} title={title!r}")
+        return True
+    except (RuntimeError, ValueError) as e:
         print(f"  ! ntfy push failed: {e}")
+        return False
 
 
 # --------------------------------------------------------------- fair models
