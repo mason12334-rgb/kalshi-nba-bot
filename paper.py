@@ -102,10 +102,10 @@ def log(edges_path):
         added += 1
     base = dict(parlay_max_gap=MAX_GAP, parlay_yes_only=False, sgp=False, fee_rate=0.07,
                 parlay_min_edge=0.05, parlays=1)
-    a_rows = [r for r in rows if r["grade"] in ("A", "")]  # parlays only from A-grade legs
+    a_rows = [r for r in rows if r["grade"] in ("A", "") and r["roi"] >= MIN_EDGE]  # A legs with a real edge
     best = k.build_parlays(a_rows, types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
     if not best:  # same fallback as the phone alert: allow B legs
-        best = k.build_parlays([r for r in rows if r["grade"] in ("A", "B", "")],
+        best = k.build_parlays([r for r in rows if r["grade"] in ("A", "B", "") and r["roi"] >= MIN_EDGE],
                                types.SimpleNamespace(max_legs=3, parlay_min_prob=0.08, **base))
         for p in best:
             p["with_b"] = True
